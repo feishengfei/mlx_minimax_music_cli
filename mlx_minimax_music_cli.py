@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-MiniMax‑Music3 MLX 独立脚本，对接YAML输入，带三阶段进度回调
-环境：conda mlx，已安装 pip install mlx‑minimax‑music3 pydub
-注意：pydub依赖ffmpeg，brew install ffmpeg
+MiniMax‑Music3 MLX‑Audio 独立YAML命令行生成工具
+环境：conda activate audio，使用Blaizzy/mlx‑audio指定commit版本
+依赖：pip install pydub pyyaml ; brew install ffmpeg
 
 运行示例：
-  python generate_from_yaml.py ./song.yaml
-  python generate_from_yaml.py ./song.yaml -M /other/model/path
+  python generate_music.py ./song.yaml
+  python generate_music.py ./song.yaml -M ~/mlx/MiniMax-Music3-8bit
 """
 import argparse
 import yaml
@@ -14,22 +14,16 @@ import re
 import time
 from pathlib import Path
 from pydub import AudioSegment
-from mlx_minimax_music3.pipeline import Music3Pipeline, GenerationRequest
-from mlx_minimax_music3.autoregressive import GenerationProgress
-from mlx_minimax_music3.acoustic import FlowProgress
+import mlx.core as mx
+from mlx_audio.music import load
+from mlx_audio.audio_io import write as audio_write
 
 # ===================== 常量（对齐原始ComfyUI工作流） =====================
 SEED = 2947697995307
 DEFAULT_MODEL_PATH = "/Users/felix/mlx/MiniMax-Music3-8bit"
-# 对齐ComfyUI MiniMaxMusic3TextEncode + KSampler 参数
-AUTOREG_CFG_SCALE = 1.7
-AUTOREG_TOP_K = 50
 FLOW_STEPS = 30
-FLOW_CFG_SCALE = 1.7
-
-# mp3输出配置：恒定比特率CBR 320kbps，44100Hz，强制立体声
+# mp3输出配置：恒定比特率CBR 320kbps
 MP3_CBR_BITRATE = "320k"
-MP3_TARGET_SAMPLE_RATE = 44100
 
 def sanitize_filename(name: str) -> str:
     """清洗文件名/目录名，替换非法字符为下划线"""
@@ -66,17 +60,10 @@ def parse_yaml_file(yaml_path: Path):
 
 def post_process_audio_to_mp3(src_wav: Path, dst_mp3: Path):
     """
-    后处理：仅用于生成mp3成品
-    1.读取原始wav
-    2.重采样到44100Hz
-    3.强制立体声（单声道复制左右通道）
-    4.导出 CBR 320kbps mp3
+    仅转码输出CBR‑320kbps mp3。
+    注意：mlx‑audio原生输出已经是44100Hz立体声，不再做重采样、声道转换。
     """
     seg = AudioSegment.from_wav(str(src_wav))
-    seg = seg.set_frame_rate(MP3_TARGET_SAMPLE_RATE)
-    if seg.channels == 1:
-        seg = seg.set_channels(2)
-        print("[AudioPost] mono → stereo (duplicate channels)")
     seg.export(
         dst_mp3,
         format="mp3",
@@ -84,18 +71,27 @@ def post_process_audio_to_mp3(src_wav: Path, dst_mp3: Path):
     )
     print(f"[AudioPost] Finished mp3: {dst_mp3.resolve()}")
 
+def is_local_filesystem_path(s: str) -> bool:
+    """简单判断是否为本地磁盘路径：以 / ~ 开头则视为本地路径，否则当做HF repo‑id"""
+    return s.startswith("/") or s.startswith("~")
+
 def main():
-    parser = argparse.ArgumentParser(description="MiniMax‑Music3 MLX generate from yaml")
+    parser = argparse.ArgumentParser(description="MiniMax‑Music3 MLX‑Audio generate from yaml")
     parser.add_argument("yaml", type=Path, help="输入yaml文件路径")
-    parser.add_argument("-M", "--model", default=DEFAULT_MODEL_PATH, type=Path, help="模型本地目录")
+    parser.add_argument("-M", "--model", default=DEFAULT_MODEL_PATH, help="本地模型目录 或者 HuggingFace repo‑id")
     args = parser.parse_args()
 
     yaml_in: Path = args.yaml
-    model_dir: Path = args.model
+    model_arg: str = args.model
+
     if not yaml_in.exists():
         raise FileNotFoundError(f"Input yaml not found: {yaml_in}")
-    if not model_dir.exists():
-        raise FileNotFoundError(f"Model directory not found: {model_dir}")
+
+    # 本地路径才做存在性校验；HF仓库id跳过磁盘校验
+    if is_local_filesystem_path(model_arg):
+        model_p = Path(model_arg).expanduser()
+        if not model_p.exists():
+            raise FileNotFoundError(f"Model directory not found: {model_p.resolve()}")
 
     # 1.解析yaml
     title_raw, caption, lyrics, maxduration = parse_yaml_file(yaml_in)
@@ -119,82 +115,46 @@ def main():
     raw_wav_out = out_root / f"{sanitized_title}.wav"
     final_mp3_out = out_root / f"{sanitized_title}.mp3"
 
-    # 2.加载pipeline
-    print(f"\n[Model Load] {model_dir.resolve()}")
-    pipe = Music3Pipeline(str(model_dir))
+    # 2.加载模型
+    print(f"\n[Model Load] {model_arg}")
+    model = load(model_arg)
 
-    # 3. GenerationRequest 严格匹配类签名，对齐ComfyUI原始参数
-    req = GenerationRequest(
-        caption=caption,
-        lyrics=lyrics,
-        audio_duration=float(maxduration),
-        seed=SEED,
-        autoregressive_cfg_scale=AUTOREG_CFG_SCALE,
-        autoregressive_top_k=AUTOREG_TOP_K,
-        flow_steps=FLOW_STEPS,
-        flow_cfg_scale=FLOW_CFG_SCALE
-    )
-
-    # ------------------------------
-    # 回调闭包：用于阶段一autoregressive进度计时
-    # ------------------------------
-    _autoreg_state = {
-        "prev_time": None,
-        "start_time": None,
-    }
-
-    def cb_autoregressive(prog: GenerationProgress):
-        """阶段一：自回归生成回调，计算瞬时/平均 s/frame（对应comfy的7‑8s per frame）"""
-        now = time.perf_counter()
-        if _autoreg_state["start_time"] is None:
-            _autoreg_state["start_time"] = now
-            _autoreg_state["prev_time"] = now
-        frame = prog.frame
-        total = prog.total_frames
-        pct = 100.0 * frame / total if total > 0 else 0.0
-
-        instant_s_per_frame = None
-        if _autoreg_state["prev_time"] is not None:
-            instant_s_per_frame = now - _autoreg_state["prev_time"]
-        avg_s_per_frame = (now - _autoreg_state["start_time"]) / frame if frame > 0 else 0.0
-        _autoreg_state["prev_time"] = now
-
-        parts = [f"[Autoregressive] frame {frame}/{total}  {pct:.1f}%"]
-        if instant_s_per_frame is not None:
-            parts.append(f"instant:{instant_s_per_frame:.2f}s/frame")
-        parts.append(f"avg:{avg_s_per_frame:.2f}s/frame")
-        print("\r" + " | ".join(parts), end="", flush=True)
-        if frame >= total:
-            print() # 完成后换行
-
-    def cb_flow(prog: FlowProgress):
-        """阶段二 flow‑matching采样回调"""
-        print(f"[Flow‑Matching] step {prog.step}/{prog.total_steps}")
-
-    def cb_decode(current_chunk: int, total_chunk: int):
-        """阶段三 vocoder解码回调"""
-        print(f"[Decode‑Vocoder] chunk {current_chunk}/{total_chunk}")
-
-    # 计时总外层
+    # 3.生成迭代获取音频块
     t0_total = time.perf_counter()
-    result = pipe.generate(
-        request=req,
-        output=str(raw_wav_out),
-        overwrite=True,
-        autoregressive_progress=cb_autoregressive,
-        flow_progress=cb_flow,
-        decode_progress=cb_decode
-    )
+    chunks = []
+    sample_rate = None
+
+    print("[Generation] Running generate ...")
+    for res in model.generate(
+        text=caption,
+        lyrics=lyrics,
+        duration=float(maxduration),
+        steps=FLOW_STEPS,
+        seed=SEED
+    ):
+        if sample_rate is None:
+            sample_rate = res.sample_rate
+        elif res.sample_rate != sample_rate:
+            raise RuntimeError(f"Inconsistent sample rate: got {res.sample_rate}, expected {sample_rate}")
+        chunks.append(res.audio)
+
+    if not chunks or sample_rate is None:
+        raise RuntimeError("Generation produced empty audio result")
+
+    # 拼接全部音频片段
+    if len(chunks) == 1:
+        full_audio = chunks[0]
+    else:
+        full_audio = mx.concatenate(chunks, axis=0)
+
+    # 写出原生wav（mlx‑audio原生44100Hz stereo）
+    audio_write(raw_wav_out, full_audio, sample_rate)
     total_elapsed = time.perf_counter() - t0_total
 
-    # 从metadata读取各个stage耗时
-    print("\n==== Stage Timing Report ====")
-    for st in result.metadata.stage_timings:
-        print(f"  {st.label:16s}: {st.seconds:.2f} s")
-    print(f"[Timing] 全部总耗时: {total_elapsed:.2f} s")
-    print(f"[Raw WAV] MLX原始输出: {raw_wav_out.resolve()}")
+    print(f"\n[Timing] 全部总耗时: {total_elapsed:.2f} s")
+    print(f"[Raw WAV] MLX‑Audio原始输出: {raw_wav_out.resolve()}")
 
-    # 4.后处理得到成品mp3
+    # 4.转码得到mp3成品（仅CBR‑320kbps，不再做重采样/声道转换）
     post_process_audio_to_mp3(raw_wav_out, final_mp3_out)
 
     print("\n==== All output files ====")
