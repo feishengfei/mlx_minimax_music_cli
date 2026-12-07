@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MiniMax‑Music3 MLX 独立脚本，对接YAML输入
+MiniMax‑Music3 MLX 独立脚本，对接YAML输入，带三阶段进度回调
 环境：conda mlx，已安装 pip install mlx‑minimax‑music3 pydub
 注意：pydub依赖ffmpeg，brew install ffmpeg
 
@@ -14,7 +14,9 @@ import re
 import time
 from pathlib import Path
 from pydub import AudioSegment
-from mlx_minimax_music3 import Music3Pipeline, GenerationRequest
+from mlx_minimax_music3.pipeline import Music3Pipeline, GenerationRequest
+from mlx_minimax_music3.autoregressive import GenerationProgress
+from mlx_minimax_music3.acoustic import FlowProgress
 
 # ===================== 常量（对齐原始ComfyUI工作流） =====================
 SEED = 2947697995307
@@ -84,7 +86,6 @@ def post_process_audio_to_mp3(src_wav: Path, dst_mp3: Path):
 
 def main():
     parser = argparse.ArgumentParser(description="MiniMax‑Music3 MLX generate from yaml")
-    # yaml路径改为位置必选参数
     parser.add_argument("yaml", type=Path, help="输入yaml文件路径")
     parser.add_argument("-M", "--model", default=DEFAULT_MODEL_PATH, type=Path, help="模型本地目录")
     args = parser.parse_args()
@@ -134,20 +135,63 @@ def main():
         flow_cfg_scale=FLOW_CFG_SCALE
     )
 
-    # 计时区分两个阶段：1 token生成；2解码
+    # ------------------------------
+    # 回调闭包：用于阶段一autoregressive进度计时
+    # ------------------------------
+    _autoreg_state = {
+        "prev_time": None,
+        "start_time": None,
+    }
+
+    def cb_autoregressive(prog: GenerationProgress):
+        """阶段一：自回归生成回调，计算瞬时/平均 s/frame（对应comfy的7‑8s per frame）"""
+        now = time.perf_counter()
+        if _autoreg_state["start_time"] is None:
+            _autoreg_state["start_time"] = now
+            _autoreg_state["prev_time"] = now
+        frame = prog.frame
+        total = prog.total_frames
+        pct = 100.0 * frame / total if total > 0 else 0.0
+
+        instant_s_per_frame = None
+        if _autoreg_state["prev_time"] is not None:
+            instant_s_per_frame = now - _autoreg_state["prev_time"]
+        avg_s_per_frame = (now - _autoreg_state["start_time"]) / frame if frame > 0 else 0.0
+        _autoreg_state["prev_time"] = now
+
+        parts = [f"[Autoregressive] frame {frame}/{total}  {pct:.1f}%"]
+        if instant_s_per_frame is not None:
+            parts.append(f"instant:{instant_s_per_frame:.2f}s/frame")
+        parts.append(f"avg:{avg_s_per_frame:.2f}s/frame")
+        print("\r" + " | ".join(parts), end="", flush=True)
+        if frame >= total:
+            print() # 完成后换行
+
+    def cb_flow(prog: FlowProgress):
+        """阶段二 flow‑matching采样回调"""
+        print(f"[Flow‑Matching] step {prog.step}/{prog.total_steps}")
+
+    def cb_decode(current_chunk: int, total_chunk: int):
+        """阶段三 vocoder解码回调"""
+        print(f"[Decode‑Vocoder] chunk {current_chunk}/{total_chunk}")
+
+    # 计时总外层
     t0_total = time.perf_counter()
-    t_stage1_start = time.perf_counter()
-    result = pipe.generate(request=req, output=str(raw_wav_out), overwrite=True)
-    t_stage1_end = time.perf_counter()
-
-    stage1_elapsed = t_stage1_end - t_stage1_start
-    print(f"\n[Timing] 阶段一 Token生成: {stage1_elapsed:.2f} s")
-
-    if hasattr(result, "metadata") and hasattr(result.metadata, "decode_time"):
-        stage2_elapsed = result.metadata.decode_time
-        print(f"[Timing] 阶段二 VAE‑Flow解码: {stage2_elapsed:.2f} s")
+    result = pipe.generate(
+        request=req,
+        output=str(raw_wav_out),
+        overwrite=True,
+        autoregressive_progress=cb_autoregressive,
+        flow_progress=cb_flow,
+        decode_progress=cb_decode
+    )
     total_elapsed = time.perf_counter() - t0_total
-    print(f"[Timing] 总生成耗时: {total_elapsed:.2f} s")
+
+    # 从metadata读取各个stage耗时
+    print("\n==== Stage Timing Report ====")
+    for st in result.metadata.stage_timings:
+        print(f"  {st.label:16s}: {st.seconds:.2f} s")
+    print(f"[Timing] 全部总耗时: {total_elapsed:.2f} s")
     print(f"[Raw WAV] MLX原始输出: {raw_wav_out.resolve()}")
 
     # 4.后处理得到成品mp3
